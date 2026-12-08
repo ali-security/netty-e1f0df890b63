@@ -27,11 +27,14 @@ import io.netty.util.internal.EmptyArrays;
 import io.netty.util.internal.PlatformDependent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Random;
+import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -429,6 +432,60 @@ public abstract class ZlibTest {
         assertEquals(maxAllocation, alloc.getMaxAllocation());
         assertTrue(decoder.isClosed());
         assertFalse(chDecoder.finish());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ZlibWrapper.class, names = { "ZLIB", "GZIP", "NONE" })
+    public void testDecompressionBombIsForwardedInBoundedChunks(ZlibWrapper wrapper) throws Exception {
+        // A few KiB of input that inflate to 16 MiB. Without a maxAllocation the decoder must not
+        // materialize the whole output in a single buffer: it has to forward the inflated bytes
+        // downstream in bounded chunks while it decodes, and must not drop any of them doing so.
+        final int size = 16 * 1024 * 1024;
+        final int maxChunkSize = 1024 * 1024;
+        byte[] compressed = compressZeros(wrapper, size);
+        assertTrue(compressed.length < maxChunkSize);
+
+        EmbeddedChannel chDecoder = new EmbeddedChannel(createDecoder(wrapper));
+        try {
+            assertTrue(chDecoder.writeInbound(Unpooled.wrappedBuffer(compressed)));
+            long total = 0;
+            int chunks = 0;
+            for (;;) {
+                ByteBuf buf = chDecoder.readInbound();
+                if (buf == null) {
+                    break;
+                }
+                try {
+                    assertTrue(buf.readableBytes() <= maxChunkSize,
+                            "decoder produced a single buffer of " + buf.readableBytes() + " bytes");
+                    total += buf.readableBytes();
+                    chunks++;
+                } finally {
+                    buf.release();
+                }
+            }
+            assertEquals(size, total);
+            assertTrue(chunks > 1);
+        } finally {
+            dispose(chDecoder);
+        }
+    }
+
+    private static byte[] compressZeros(ZlibWrapper wrapper, int size) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        OutputStream stream;
+        if (wrapper == ZlibWrapper.GZIP) {
+            stream = new GZIPOutputStream(out);
+        } else {
+            stream = new DeflaterOutputStream(out,
+                    new Deflater(Deflater.BEST_COMPRESSION, wrapper == ZlibWrapper.NONE));
+        }
+        byte[] zeros = new byte[64 * 1024];
+        for (int written = 0; written < size; written += zeros.length) {
+            stream.write(zeros, 0, Math.min(zeros.length, size - written));
+        }
+        stream.close();
+        return out.toByteArray();
     }
 
     private static byte[] gzip(byte[] bytes) throws IOException {
